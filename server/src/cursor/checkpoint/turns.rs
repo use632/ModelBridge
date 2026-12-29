@@ -48,14 +48,29 @@ impl CheckpointBuilder {
             };
             let mut encoded = Vec::new();
             wrapper.encode(&mut encoded)?;
+            let sync = self.sync.clone();
             let mut edges = Vec::with_capacity(turn.current.steps.len() + 1);
+            let user_message = BlobId::from_bytes(&turn.current.user_message)?;
+            if sync.get(&user_message).await?.is_none() {
+                return Err(Error::Protocol(format!(
+                    "missing current Turn user_message Blob {}",
+                    user_message.to_base64()
+                )));
+            }
             edges.push(BlobEdge {
-                child: BlobId::from_bytes(&turn.current.user_message)?,
+                child: user_message,
                 field_name: "agent_conversation_turn.user_message".into(),
             });
             for (index, raw_id) in turn.current.steps.iter().enumerate() {
+                let child = BlobId::from_bytes(raw_id)?;
+                if sync.get(&child).await?.is_none() {
+                    return Err(Error::Protocol(format!(
+                        "missing current Turn step Blob {}",
+                        child.to_base64()
+                    )));
+                }
                 edges.push(BlobEdge {
-                    child: BlobId::from_bytes(raw_id)?,
+                    child,
                     field_name: format!("agent_conversation_turn.steps[{index}]"),
                 });
             }

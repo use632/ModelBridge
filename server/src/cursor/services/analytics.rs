@@ -150,6 +150,18 @@ fn configure_agent_gates(config: &mut Value, local_loop_enabled: bool) -> Result
     let root = config
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig bootstrap config must be an object".into()))?;
+    // Statsig answers `{"has_updates": false}` (no gate set) when the client's
+    // `previous_response_hash` still matches. Patching such an incremental
+    // response would replace every gate with only the locally injected ones, so
+    // leave it untouched and let the client keep its previous evaluation.
+    if root.get("has_updates").and_then(Value::as_bool) == Some(false)
+        && root
+            .get("feature_gates")
+            .and_then(Value::as_object)
+            .is_none_or(|gates| gates.is_empty())
+    {
+        return Ok(());
+    }
     let gates = root
         .entry("feature_gates")
         .or_insert_with(|| Value::Object(Map::new()))
