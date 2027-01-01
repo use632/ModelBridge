@@ -1,13 +1,20 @@
 //! Projects buffered steps into Cursor Conversation turns.
+use std::time::Duration;
+
 use prost::Message;
 
 use crate::{
-    cursor::{checkpoint::PendingSteps, protocol::proto::agent::v1 as pb},
+    cursor::{
+        checkpoint::PendingSteps, protocol::proto::agent::v1 as pb,
+        services::blob_sync::BlobSynchronizer,
+    },
     store::{BlobEdge, BlobId},
     Error, Result,
 };
 
 use super::CheckpointBuilder;
+
+const CHILD_BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(super) struct TurnFrontier {
@@ -64,6 +71,32 @@ fn read_image_edges(step: &pb::ConversationStep) -> Result<Vec<BlobEdge>> {
     Ok(edges)
 }
 
+// `blob_edges` has foreign keys to `blobs`, so an edge whose child was never
+// cached locally (for example the children of a Turn wrapper received from the
+// client via `cache_received`) makes the whole checkpoint transaction fail with
+// `FOREIGN KEY constraint failed`. Try the client cache first, then keep only
+// edges whose child Blob actually exists.
+async fn verified_edges(sync: &BlobSynchronizer, edges: Vec<BlobEdge>) -> Vec<BlobEdge> {
+    let mut verified = Vec::with_capacity(edges.len());
+    for edge in edges {
+        match sync.get_with_timeout(&edge.child, CHILD_BLOB_FETCH_TIMEOUT).await {
+            Ok(Some(_)) => verified.push(edge),
+            Ok(None) => tracing::debug!(
+                child_blob_id = %edge.child.to_base64(),
+                field_name = %edge.field_name,
+                "Skipping checkpoint edge to missing Blob"
+            ),
+            Err(error) => tracing::debug!(
+                child_blob_id = %edge.child.to_base64(),
+                field_name = %edge.field_name,
+                %error,
+                "Skipping checkpoint edge whose Blob could not be fetched"
+            ),
+        }
+    }
+    verified
+}
+
 impl CheckpointBuilder {
     pub(super) async fn project_turns(
         &mut self,
@@ -83,7 +116,7 @@ impl CheckpointBuilder {
         for step in &presentation.steps {
             let mut encoded = Vec::new();
             step.encode(&mut encoded)?;
-            let edges = read_image_edges(step)?;
+            let edges = verified_edges(&self.sync, read_image_edges(step)?).await;
             let id = self.sync.persist(&encoded, &edges).await?;
             append_step(&mut turn.current, step, id)?;
         }
@@ -108,6 +141,7 @@ impl CheckpointBuilder {
                     field_name: format!("agent_conversation_turn.steps[{index}]"),
                 });
             }
+            let edges = verified_edges(&self.sync, edges).await;
             turn.current_id = Some(self.sync.persist(&encoded, &edges).await?);
         }
         let mut ids = turn.preceding.clone();

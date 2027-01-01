@@ -68,6 +68,19 @@ impl Store {
             .execute(&mut **tx)
             .await?;
         for edge in edges {
+            let child_exists = sqlx::query("SELECT 1 FROM blobs WHERE blob_id = ?")
+                .bind(edge.child.as_bytes().as_slice())
+                .fetch_optional(&mut **tx)
+                .await?
+                .is_some();
+            if !child_exists {
+                tracing::debug!(
+                    child_blob_id = %edge.child.to_base64(),
+                    field_name = %edge.field_name,
+                    "Skipping Blob edge to missing child"
+                );
+                continue;
+            }
             sqlx::query(
                 "INSERT OR IGNORE INTO blob_edges(parent_blob_id, child_blob_id, field_name) VALUES (?, ?, ?)",
             )
@@ -111,5 +124,54 @@ impl Store {
         let mut closure: Vec<_> = seen.into_iter().collect();
         closure.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
         Ok(closure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn temp_store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+        (directory, store)
+    }
+
+    #[tokio::test]
+    async fn edges_to_missing_children_are_skipped() {
+        let (_directory, store) = temp_store().await;
+        let missing = BlobId::digest(b"missing child");
+        let parent = store
+            .put_blob(
+                b"parent with missing child",
+                &[BlobEdge {
+                    child: missing,
+                    field_name: "missing".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(store.get_blob(&parent).await.unwrap().is_some());
+        assert_eq!(store.blob_closure(&[parent]).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn edges_to_present_children_are_recorded() {
+        let (_directory, store) = temp_store().await;
+        let child = store.put_blob(b"child", &[]).await.unwrap();
+        let parent = store
+            .put_blob(
+                b"parent",
+                &[BlobEdge {
+                    child: child.clone(),
+                    field_name: "child".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let closure = store.blob_closure(&[parent]).await.unwrap();
+        assert_eq!(closure.len(), 2);
+        assert!(closure.contains(&child));
     }
 }

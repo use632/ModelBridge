@@ -162,6 +162,19 @@ fn configure_agent_gates(config: &mut Value, local_loop_enabled: bool) -> Result
     let root = config
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig bootstrap config must be an object".into()))?;
+    // Statsig answers `{"has_updates": false}` (without any gate set) for an
+    // incremental poll whose `previous_response_hash` still matches. Patching
+    // such a response would replace every gate with only the locally injected
+    // ones, so leave it untouched and let the client keep its previous
+    // evaluation (including gates such as `molten_agents_window`).
+    if root.get("has_updates").and_then(Value::as_bool) == Some(false)
+        && root
+            .get("feature_gates")
+            .and_then(Value::as_object)
+            .is_none_or(|gates| gates.is_empty())
+    {
+        return Ok(());
+    }
     let gates = root
         .entry("feature_gates")
         .or_insert_with(|| Value::Object(Map::new()))
@@ -429,6 +442,40 @@ mod tests {
                 config["dynamic_configs"]["kept"]
             );
             assert_eq!(patched["user"], config["user"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn incremental_bootstrap_without_gates_is_passed_through() {
+        let config = json!({ "has_updates": false });
+        let message = BootstrapStatsigResponse {
+            config: config.to_string(),
+            generated_at_ms: 456,
+        };
+        for framed in [false, true] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/proto"),
+            );
+            let response = patch_upstream(
+                proxy::BufferedResponse {
+                    status: StatusCode::OK,
+                    headers,
+                    body: encode_unary(message.encode_to_vec(), framed),
+                },
+                true,
+            )
+            .unwrap();
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let (actual_framed, payload) = unary_payload(&body).unwrap();
+            assert_eq!(actual_framed, framed);
+            let decoded = BootstrapStatsigResponse::decode(payload).unwrap();
+            assert_eq!(decoded.generated_at_ms, message.generated_at_ms);
+            let patched: Value = serde_json::from_str(&decoded.config).unwrap();
+            assert_eq!(patched, config);
+            assert!(patched.get("feature_gates").is_none());
+            assert!(patched.get("dynamic_configs").is_none());
         }
     }
 
