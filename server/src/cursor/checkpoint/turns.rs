@@ -79,7 +79,10 @@ fn read_image_edges(step: &pb::ConversationStep) -> Result<Vec<BlobEdge>> {
 async fn verified_edges(sync: &BlobSynchronizer, edges: Vec<BlobEdge>) -> Vec<BlobEdge> {
     let mut verified = Vec::with_capacity(edges.len());
     for edge in edges {
-        match sync.get_with_timeout(&edge.child, CHILD_BLOB_FETCH_TIMEOUT).await {
+        match sync
+            .get_with_timeout(&edge.child, CHILD_BLOB_FETCH_TIMEOUT)
+            .await
+        {
             Ok(Some(_)) => verified.push(edge),
             Ok(None) => tracing::debug!(
                 child_blob_id = %edge.child.to_base64(),
